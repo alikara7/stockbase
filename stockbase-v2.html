@@ -1757,6 +1757,108 @@ function norm(s) {
 
 let _excelFileData = null;
 let excelDuplicatePolicy = null;
+let excelBlankPolicy = 'keep';
+let excelMissingPolicy = 'keep';
+
+function getWorkbookKeys(wb) {
+  const keys = { products: new Set(), materials: new Set(), koli: new Set(), poset: new Set() };
+  const productSheets = [
+    [0, 'yurtici', row => ({ name: cellStr(row, 3), company: cellStr(row, 1) })],
+    [1, 'fabrika', row => ({ name: cellStr(row, 2), company: cellStr(row, 1) })],
+    [2, 'yurtdisi', row => ({ name: cellStr(row, 2), company: cellStr(row, 1) })]
+  ];
+  for (const [sheetIndex, market, extractor] of productSheets) {
+    for (const row of sheetToRows(wb, sheetIndex)) {
+      const ex = extractor(row);
+      if (ex.name) keys.products.add(`product|${market}|${norm(ex.name)}|${norm(ex.company)}`);
+    }
+  }
+  for (const row of sheetToRows(wb, 3)) {
+    const supplier = cellStr(row, 1), type = cellStr(row, 2), color = cellStr(row, 3);
+    const width = cellStr(row, 4), micron = cellStr(row, 5);
+    if (!type) continue;
+    const parts = [type];
+    if (color) parts.push(color);
+    if (width) parts.push(`${width} mm`);
+    if (micron) parts.push(`${micron} µ`);
+    keys.materials.add(`material|${norm(normalizeMicronInName(parts.join(' - ')))}|${norm(supplier)}`);
+  }
+  for (const row of sheetToRows(wb, 4)) {
+    const name = cellStr(row, 3), measurements = cellStr(row, 4);
+    if (name) keys.koli.add(`koli|${norm(name)}|${norm(measurements)}`);
+  }
+  for (const row of sheetToRows(wb, 5)) {
+    const category = cellStr(row, 1), usedFor = cellStr(row, 3), measurements = cellStr(row, 4);
+    if (!category && !usedFor) continue;
+    keys.poset.add(`poset|${norm(`${category} - ${usedFor}`)}|${norm(measurements)}`);
+  }
+  return keys;
+}
+
+function countBlankQuantities(wb) {
+  let count = 0;
+  const sheetsAndColumns = [[0,7],[1,6],[2,6],[3,6],[4,7],[5,9]];
+  for (const [sheetIndex, quantityColumn] of sheetsAndColumns) {
+    for (const row of sheetToRows(wb, sheetIndex)) {
+      const quantity = row[quantityColumn];
+      if (quantity === '' || quantity == null) count++;
+    }
+  }
+  return count;
+}
+
+function countMissingRows(wb, dbProducts, dbMaterials, dbOther) {
+  const keys = getWorkbookKeys(wb);
+  let count = 0;
+  for (const p of dbProducts) {
+    if (!keys.products.has(`product|${p.market || ''}|${norm(p.name)}|${norm(p.company || '')}`)) count++;
+  }
+  for (const m of dbMaterials) {
+    if (!keys.materials.has(`material|${norm(m.name)}|${norm(m.supplier || '')}`)) count++;
+  }
+  for (const o of dbOther) {
+    if (o.section === 'koli' && !keys.koli.has(`koli|${norm(o.name)}|${norm(o.measurements || '')}`)) count++;
+    if (o.section === 'poset' && !keys.poset.has(`poset|${norm(o.name)}|${norm(o.measurements || '')}`)) count++;
+  }
+  return count;
+}
+
+async function applyMissingExcelPolicy(wb, dbProducts, dbMaterials, dbOther) {
+  if (excelMissingPolicy !== 'zero') return 0;
+  const keys = getWorkbookKeys(wb);
+  let updated = 0;
+  for (const p of dbProducts) {
+    const key = `product|${p.market || ''}|${norm(p.name)}|${norm(p.company || '')}`;
+    if (!keys.products.has(key) && (Number(p.qty) || 0) !== 0) {
+      const { error } = await sb.from('products').update({ qty: 0 }).eq('id', p.id);
+      if (error) throw error;
+      p.qty = 0;
+      updated++;
+    }
+  }
+  for (const m of dbMaterials) {
+    const key = `material|${norm(m.name)}|${norm(m.supplier || '')}`;
+    if (!keys.materials.has(key) && (Number(m.qty) || 0) !== 0) {
+      const { error } = await sb.from('materials').update({ qty: 0 }).eq('id', m.id);
+      if (error) throw error;
+      m.qty = 0;
+      updated++;
+    }
+  }
+  for (const o of dbOther) {
+    let key = '';
+    if (o.section === 'koli') key = `koli|${norm(o.name)}|${norm(o.measurements || '')}`;
+    if (o.section === 'poset') key = `poset|${norm(o.name)}|${norm(o.measurements || '')}`;
+    const present = o.section === 'koli' ? keys.koli.has(key) : o.section === 'poset' ? keys.poset.has(key) : true;
+    if (!present && (Number(o.qty) || 0) !== 0) {
+      const { error } = await sb.from('othermaterials').update({ qty: 0 }).eq('id', o.id);
+      if (error) throw error;
+      o.qty = 0;
+      updated++;
+    }
+  }
+  return updated;
+}
 
 function getExcelDuplicateKeys(wb, dbProducts, dbMaterials, dbOther) {
   const keys = new Map();
@@ -1860,6 +1962,51 @@ function resolveExcelDuplicatePolicy(policy) {
   window.resolveExcelDuplicatePolicy = null;
 }
 
+function askExcelPreflightChoices(wb, dbProducts, dbMaterials, dbOther) {
+  const blankCount = countBlankQuantities(wb);
+  const missingCount = countMissingRows(wb, dbProducts, dbMaterials, dbOther);
+  if (!blankCount && !missingCount) return Promise.resolve('continue');
+
+  const tr = lang === 'tr';
+  showExcelOverlay('⚠️',
+    tr ? 'Yükleme öncesi kontrol' : 'Upload preflight',
+    `<p style="text-align:center">${tr
+      ? 'Dosyada karar gerektiren alanlar bulundu. Her satır için tekrar sorulmayacak.'
+      : 'The file has items that need a decision. The app will not ask for each row.'}</p>
+     ${blankCount ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:10px">
+       <b>${blankCount} ${tr ? 'boş miktar hücresi' : 'blank quantity cells'}</b>
+       <div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap">
+         <label><input type="radio" name="excelBlankPolicy" value="keep" checked> ${tr ? 'Mevcut stokları koru' : 'Keep existing quantities'}</label>
+         <label><input type="radio" name="excelBlankPolicy" value="zero"> ${tr ? 'Sıfır olarak kullan' : 'Use zero'}</label>
+       </div>
+     </div>` : ''}
+     ${missingCount ? `<div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:10px">
+       <b>${missingCount} ${tr ? 'Excel dosyasında bulunmayan mevcut kayıt' : 'existing records missing from Excel'}</b>
+       <div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap">
+         <label><input type="radio" name="excelMissingPolicy" value="keep" checked> ${tr ? 'Mevcut stokları koru' : 'Keep existing stock'}</label>
+         <label><input type="radio" name="excelMissingPolicy" value="zero"> ${tr ? 'Eksik kayıtların stokunu sıfırla' : 'Set missing stock to zero'}</label>
+       </div>
+     </div>` : ''}`,
+    false);
+  document.getElementById('excel-ov-btns').style.display = 'flex';
+  document.getElementById('excel-ov-btns').innerHTML = `
+    <button class="ld-cancel" onclick="resolveExcelPreflight('cancel')">${tr ? 'İptal' : 'Cancel'}</button>
+    <button class="ld-confirm" style="background:var(--green)" onclick="resolveExcelPreflight('continue')">${tr ? 'Devam et' : 'Continue'}</button>`;
+
+  return new Promise(resolve => { window.resolveExcelPreflight = resolve; });
+}
+
+function resolveExcelPreflight(action) {
+  const blank = document.querySelector('input[name="excelBlankPolicy"]:checked');
+  const missing = document.querySelector('input[name="excelMissingPolicy"]:checked');
+  excelBlankPolicy = blank ? blank.value : 'keep';
+  excelMissingPolicy = missing ? missing.value : 'keep';
+  if (typeof window.resolveExcelPreflight === 'function') {
+    window.resolveExcelPreflight(action);
+  }
+  window.resolveExcelPreflight = null;
+}
+
 async function handleExcelUpload(input) {
   const file = input.files[0];
   input.value = '';
@@ -1935,6 +2082,13 @@ async function doExcelSync(wb) {
       return;
     }
 
+    const preflight = await askExcelPreflightChoices(wb, dbProducts, dbMaterials, dbOther);
+    if (preflight === 'cancel') {
+      closeExcelOverlay();
+      toast(lang === 'tr' ? 'Excel yükleme iptal edildi' : 'Excel upload cancelled', 'info');
+      return;
+    }
+
     const results = { products: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
                       materials: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
                       koli: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
@@ -1965,6 +2119,8 @@ async function doExcelSync(wb) {
 
     // ── Sheet 6: POŞET → othermaterials (poset) ──
     await syncPosetSheet(wb, sheets, 5, dbOther, results.poset);
+
+    await applyMissingExcelPolicy(wb, dbProducts, dbMaterials, dbOther);
 
     // Show results
     const totalUpdated = results.products.updated + results.materials.updated + results.koli.updated + results.poset.updated;
@@ -2021,7 +2177,13 @@ async function doExcelSync(wb) {
 }
 
 function cellStr(row, col) { return (row[col] != null) ? String(row[col]).trim() : ''; }
-function cellNum(row, col) { const v = parseFloat(row[col]); return isNaN(v) ? 0 : Math.round(v); }
+function cellNum(row, col) {
+  if (row[col] === '' || row[col] == null) {
+    return excelBlankPolicy === 'zero' ? 0 : null;
+  }
+  const v = parseFloat(row[col]);
+  return isNaN(v) ? (excelBlankPolicy === 'zero' ? 0 : null) : Math.round(v);
+}
 
 function sheetToRows(wb, sheetIndex) {
   if (sheetIndex >= wb.SheetNames.length) return [];
@@ -2046,9 +2208,11 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
     const match = marketProducts.find(p => norm(p.name) === nName && norm(p.company || '') === nComp);
     if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      const targetQty = excelDuplicatePolicy === 'merge'
-        ? (Number(match.qty) || 0) + ex.qty
-        : ex.qty;
+      const targetQty = ex.qty == null
+        ? match.qty
+        : excelDuplicatePolicy === 'merge'
+          ? (Number(match.qty) || 0) + ex.qty
+          : ex.qty;
       if (match.qty !== targetQty || match.koli_ici !== ex.koli_ici || match.koli_adet !== ex.koli_adet) {
         const ch = [];
         if (match.qty !== targetQty) ch.push(`qty:${match.qty}→${targetQty}`);
@@ -2065,7 +2229,7 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
     } else if (nName) {
       // New product — insert it
       const unit = hasCodeCol ? cellStr(row, 4) : cellStr(row, 3);
-      const { error } = await sb.from('products').insert({ id: uid(), name: ex.name, company: ex.company, unit: unit || 'ADET', qty: ex.qty, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet, min: 0, market, category: '' });
+      const { error } = await sb.from('products').insert({ id: uid(), name: ex.name, company: ex.company, unit: unit || 'ADET', qty: ex.qty ?? 0, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet, min: 0, market, category: '' });
       if (error) throw error;
       result.added++;
     }
@@ -2099,9 +2263,11 @@ async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
     const match = dbMaterials.find(m => norm(m.name) === nName && norm(m.supplier || '') === nSupplier);
     if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      const targetQty = excelDuplicatePolicy === 'merge'
-        ? (Number(match.qty) || 0) + qty
-        : qty;
+      const targetQty = qty == null
+        ? match.qty
+        : excelDuplicatePolicy === 'merge'
+          ? (Number(match.qty) || 0) + qty
+          : qty;
       if (match.qty !== targetQty) {
         result.changes.push(`${match.name} [${supplier}] (qty:${match.qty}→${targetQty})`);
         const { error } = await sb.from('materials').update({ qty: targetQty }).eq('id', match.id);
@@ -2113,7 +2279,7 @@ async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
       }
     } else {
       // New material — insert it
-      const { error } = await sb.from('materials').insert({ id: uid(), name: composedName, category: type, supplier, unit: 'KG', qty, min: 0 });
+      const { error } = await sb.from('materials').insert({ id: uid(), name: composedName, category: type, supplier, unit: 'KG', qty: qty ?? 0, min: 0 });
       if (error) throw error;
       result.added++;
     }
@@ -2137,9 +2303,11 @@ async function syncKoliSheet(wb, sheets, sheetIdx, dbOther, result) {
     const match = koliItems.find(o => norm(o.name) === nName && norm(o.measurements || '') === nMsr);
     if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      const targetQty = excelDuplicatePolicy === 'merge'
-        ? (Number(match.qty) || 0) + qty
-        : qty;
+      const targetQty = qty == null
+        ? match.qty
+        : excelDuplicatePolicy === 'merge'
+          ? (Number(match.qty) || 0) + qty
+          : qty;
       if (match.qty !== targetQty) {
         result.changes.push(`${match.name} (qty:${match.qty}→${targetQty})`);
         const { error } = await sb.from('othermaterials').update({ qty: targetQty }).eq('id', match.id);
@@ -2154,7 +2322,7 @@ async function syncKoliSheet(wb, sheets, sheetIdx, dbOther, result) {
       const category = cellStr(row, 1);  // C2
       const usedFor = cellStr(row, 2);   // C3 => condition hint
       const cond = (usedFor && norm(usedFor).includes('YEN')) ? 'yeni' : 'eski';
-      const { error } = await sb.from('othermaterials').insert({ id: uid(), name, category: category || 'KOLİ', unit: 'ADET', qty, min: 0, section: 'koli', condition: cond, measurements });
+      const { error } = await sb.from('othermaterials').insert({ id: uid(), name, category: category || 'KOLİ', unit: 'ADET', qty: qty ?? 0, min: 0, section: 'koli', condition: cond, measurements });
       if (error) throw error;
       result.added++;
     }
@@ -2182,9 +2350,11 @@ async function syncPosetSheet(wb, sheets, sheetIdx, dbOther, result) {
     const match = posetItems.find(o => norm(o.name) === nName && norm(o.measurements || '') === nMsr);
     if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      const targetQty = excelDuplicatePolicy === 'merge'
-        ? (Number(match.qty) || 0) + qty
-        : qty;
+      const targetQty = qty == null
+        ? match.qty
+        : excelDuplicatePolicy === 'merge'
+          ? (Number(match.qty) || 0) + qty
+          : qty;
       if (match.qty !== targetQty) {
         result.changes.push(`${match.name} (qty:${match.qty}→${targetQty})`);
         const { error } = await sb.from('othermaterials').update({ qty: targetQty }).eq('id', match.id);
@@ -2196,7 +2366,7 @@ async function syncPosetSheet(wb, sheets, sheetIdx, dbOther, result) {
       }
     } else if (nName.length > 3) {
       // New poset item — insert it
-      const { error } = await sb.from('othermaterials').insert({ id: uid(), name: composedName, category: category || 'POŞET', unit: 'KG', qty, min: 0, section: 'poset', condition: 'yeni', measurements });
+      const { error } = await sb.from('othermaterials').insert({ id: uid(), name: composedName, category: category || 'POŞET', unit: 'KG', qty: qty ?? 0, min: 0, section: 'poset', condition: 'yeni', measurements });
       if (error) throw error;
       result.added++;
     }
