@@ -1542,11 +1542,13 @@ async function saveItem() {
   try {
     if (editId) {
       const old = getList(editType).find(i => i.id === editId);
-      await sb.from(editType).update({ name, category: cat, qty, unit, min, ...extra }).eq('id', editId);
+      const { error } = await sb.from(editType).update({ name, category: cat, qty, unit, min, ...extra }).eq('id', editId);
+      if (error) throw error;
       await addHistory('update', `Updated "${name}" — qty: ${old.qty} → ${qty} ${unit}`);
       toast(t('itemUpdated'));
     } else {
-      await sb.from(editType).insert({ id: uid(), name, category: cat, qty, unit, min, ...extra });
+      const { error } = await sb.from(editType).insert({ id: uid(), name, category: cat, qty, unit, min, ...extra });
+      if (error) throw error;
       await addHistory('add', `Added "${name}" to ${editType} — qty: ${qty} ${unit}`);
       toast(t('itemAdded'));
     }
@@ -1579,7 +1581,8 @@ async function saveUpdate() {
   const oldQty = item.qty;
   const newQty = action === 'set' ? amount : action === 'add' ? oldQty + amount : Math.max(0, oldQty - amount);
   try {
-    await sb.from(type).update({ qty: newQty }).eq('id', id);
+    const { error } = await sb.from(type).update({ qty: newQty }).eq('id', id);
+    if (error) throw error;
     const desc = action === 'set' ? `set to ${newQty}` : action === 'add'
       ? `+${amount} (${oldQty}→${newQty})` : `-${amount} (${oldQty}→${newQty})`;
     await addHistory('update', `"${item.name}" stock: ${desc} ${item.unit}`);
@@ -1601,7 +1604,8 @@ function confirmDelete(type, id) {
 async function deleteItem(type, id) {
   const item = getList(type).find(i => i.id === id);
   try {
-    await sb.from(type).delete().eq('id', id);
+    const { error } = await sb.from(type).delete().eq('id', id);
+    if (error) throw error;
     await addHistory('delete', `Deleted "${item.name}" from ${type}`);
     toast(t('itemDeleted'));
   } catch(e) { toast(t('deleteFailed'), 'error'); }
@@ -1618,7 +1622,8 @@ function confirmClearHistory() {
 }
 async function clearHistory() {
   try {
-    await sb.from('history').delete().not('id', 'is', null);
+    const { error } = await sb.from('history').delete().not('id', 'is', null);
+    if (error) throw error;
     toast(t('historyCleared'));
   } catch(e) { toast(t('clearHistoryFailed'), 'error'); }
 }
@@ -1630,8 +1635,11 @@ async function addHistory(action, text) {
     now.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
   const ts = now.getTime();
   try {
-    await sb.from('history').insert({ id: uid(), action, text, time, ts, username: userName });
-  } catch(e) {}
+    const { error } = await sb.from('history').insert({ id: uid(), action, text, time, ts, username: userName });
+    if (error) throw error;
+  } catch(e) {
+    console.error('History write failed:', e);
+  }
 }
 
 // ─── MATERIAL COLOR TAG ──────────────────────────────────
@@ -1748,6 +1756,109 @@ function norm(s) {
 }
 
 let _excelFileData = null;
+let excelDuplicatePolicy = null;
+
+function getExcelDuplicateKeys(wb, dbProducts, dbMaterials, dbOther) {
+  const keys = new Map();
+
+  const addKey = (section, key, label) => {
+    if (!keys.has(key)) keys.set(key, { section, label, count: 1 });
+    else keys.get(key).count++;
+  };
+
+  const productSheets = [
+    [0, 'yurtici', row => ({ name: cellStr(row, 3), company: cellStr(row, 1) }), true],
+    [1, 'fabrika', row => ({ name: cellStr(row, 2), company: cellStr(row, 1) }), false],
+    [2, 'yurtdisi', row => ({ name: cellStr(row, 2), company: cellStr(row, 1) }), false]
+  ];
+  for (const [sheetIndex, market, extractor] of productSheets) {
+    for (const row of sheetToRows(wb, sheetIndex)) {
+      const ex = extractor(row);
+      if (!ex.name) continue;
+      const key = `product|${market}|${norm(ex.name)}|${norm(ex.company)}`;
+      addKey('Product', key, `${ex.company || 'No company'} — ${ex.name}`);
+    }
+  }
+
+  for (const row of sheetToRows(wb, 3)) {
+    const supplier = cellStr(row, 1), type = cellStr(row, 2), color = cellStr(row, 3);
+    const width = cellStr(row, 4), micron = cellStr(row, 5);
+    if (!type) continue;
+    const parts = [type];
+    if (color) parts.push(color);
+    if (width) parts.push(`${width} mm`);
+    if (micron) parts.push(`${micron} µ`);
+    const name = normalizeMicronInName(parts.join(' - '));
+    const key = `material|${norm(name)}|${norm(supplier)}`;
+    addKey('Raw Material', key, `${name} — ${supplier || 'No supplier'}`);
+  }
+
+  for (const row of sheetToRows(wb, 4)) {
+    const name = cellStr(row, 3), measurements = cellStr(row, 4);
+    if (!name) continue;
+    addKey('Box', `koli|${norm(name)}|${norm(measurements)}`, `${name} — ${measurements}`);
+  }
+  for (const row of sheetToRows(wb, 5)) {
+    const category = cellStr(row, 1), usedFor = cellStr(row, 3), measurements = cellStr(row, 4);
+    if (!category && !usedFor) continue;
+    const name = `${category} - ${usedFor}`;
+    addKey('Bag', `poset|${norm(name)}|${norm(measurements)}`, `${name} — ${measurements}`);
+  }
+
+  for (const p of dbProducts) {
+    const key = `product|${p.market || ''}|${norm(p.name)}|${norm(p.company || '')}`;
+    if (keys.has(key)) keys.get(key).count++;
+  }
+  for (const m of dbMaterials) {
+    const key = `material|${norm(m.name)}|${norm(m.supplier || '')}`;
+    if (keys.has(key)) keys.get(key).count++;
+  }
+  for (const o of dbOther) {
+    if (o.section === 'koli') {
+      const key = `koli|${norm(o.name)}|${norm(o.measurements || '')}`;
+      if (keys.has(key)) keys.get(key).count++;
+    }
+    if (o.section === 'poset') {
+      const key = `poset|${norm(o.name)}|${norm(o.measurements || '')}`;
+      if (keys.has(key)) keys.get(key).count++;
+    }
+  }
+
+  return [...keys.values()].filter(item => item.count > 1);
+}
+
+function askExcelDuplicatePolicy(wb, dbProducts, dbMaterials, dbOther) {
+  const duplicates = getExcelDuplicateKeys(wb, dbProducts, dbMaterials, dbOther);
+  if (!duplicates.length) return Promise.resolve('new');
+
+  const turkish = lang === 'tr';
+  const preview = duplicates.slice(0, 8).map(d => `<div style="font-size:12px;margin:5px 0;color:var(--text2)">• ${esc(d.label)}</div>`).join('');
+  const more = duplicates.length > 8 ? `<div style="font-size:12px;margin-top:8px;color:var(--muted)">+${duplicates.length - 8} ${turkish ? 'diğer aynı/tekrar kayıt' : 'other duplicate matches'}</div>` : '';
+
+  showExcelOverlay('⚠️',
+    turkish ? 'Tekrarlanan stok bulundu' : 'Duplicate stock found',
+    `<p style="text-align:center">${turkish
+      ? `${duplicates.length} aynı veya tekrarlanan kayıt bulundu. Nasıl işleneceğini seçin:`
+      : `${duplicates.length} same or duplicate records were found. Choose how to process them:`}</p>
+     ${preview}${more}`,
+    false);
+  document.getElementById('excel-ov-btns').style.display = 'flex';
+  document.getElementById('excel-ov-btns').innerHTML = `
+    <button class="ld-cancel" onclick="resolveExcelDuplicatePolicy('cancel')">${turkish ? 'İptal' : 'Cancel'}</button>
+    <button class="ld-confirm" onclick="resolveExcelDuplicatePolicy('keep')">${turkish ? 'İkisini de tut' : 'Keep Both'}</button>
+    <button class="ld-confirm" style="background:var(--blue)" onclick="resolveExcelDuplicatePolicy('merge')">${turkish ? 'Miktarları birleştir' : 'Merge'}</button>
+    <button class="ld-confirm" style="background:var(--green)" onclick="resolveExcelDuplicatePolicy('new')">${turkish ? 'Yeni miktarı kullan' : 'Use New'}</button>`;
+
+  return new Promise(resolve => { window.resolveExcelDuplicatePolicy = resolve; });
+}
+
+function resolveExcelDuplicatePolicy(policy) {
+  excelDuplicatePolicy = policy;
+  if (typeof window.resolveExcelDuplicatePolicy === 'function') {
+    window.resolveExcelDuplicatePolicy(policy);
+  }
+  window.resolveExcelDuplicatePolicy = null;
+}
 
 async function handleExcelUpload(input) {
   const file = input.files[0];
@@ -1797,6 +1908,18 @@ async function doExcelSync(wb) {
 
   try {
     const sheets = wb.SheetNames;
+    if (!Array.isArray(sheets) || sheets.length < 6) {
+      throw new Error(lang === 'tr'
+        ? 'Excel dosyasında 6 stok sayfası bulunamadı'
+        : 'The Excel file does not contain the 6 required stock sheets');
+    }
+    for (let sheetIndex = 0; sheetIndex < 6; sheetIndex++) {
+      if (!wb.Sheets[sheets[sheetIndex]]) {
+        throw new Error(lang === 'tr'
+          ? `${sheetIndex + 1}. Excel sayfası okunamadı`
+          : `Excel sheet ${sheetIndex + 1} could not be read`);
+      }
+    }
 
     // Reload all current rows from Supabase (every page)
     const [dbProducts, dbMaterials, dbOther] = await Promise.all([
@@ -1804,6 +1927,13 @@ async function doExcelSync(wb) {
       fetchAll('materials', 'name'),
       fetchAll('othermaterials', 'name')
     ]);
+
+    excelDuplicatePolicy = await askExcelDuplicatePolicy(wb, dbProducts, dbMaterials, dbOther);
+    if (excelDuplicatePolicy === 'cancel') {
+      closeExcelOverlay();
+      toast(lang === 'tr' ? 'Excel yükleme iptal edildi' : 'Excel upload cancelled', 'info');
+      return;
+    }
 
     const results = { products: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
                       materials: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
@@ -1914,15 +2044,20 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
     const nComp = norm(ex.company);
     // Match by name + company
     const match = marketProducts.find(p => norm(p.name) === nName && norm(p.company || '') === nComp);
-    if (match) {
+    if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      if (match.qty !== ex.qty || match.koli_ici !== ex.koli_ici || match.koli_adet !== ex.koli_adet) {
+      const targetQty = excelDuplicatePolicy === 'merge'
+        ? (Number(match.qty) || 0) + ex.qty
+        : ex.qty;
+      if (match.qty !== targetQty || match.koli_ici !== ex.koli_ici || match.koli_adet !== ex.koli_adet) {
         const ch = [];
-        if (match.qty !== ex.qty) ch.push(`qty:${match.qty}→${ex.qty}`);
+        if (match.qty !== targetQty) ch.push(`qty:${match.qty}→${targetQty}`);
         if (match.koli_ici !== ex.koli_ici) ch.push(`koli_ici:${match.koli_ici}→${ex.koli_ici}`);
         if (match.koli_adet !== ex.koli_adet) ch.push(`koli_adet:${match.koli_adet}→${ex.koli_adet}`);
         result.changes.push(`${match.name} (${ch.join(', ')})`);
-        await sb.from('products').update({ qty: ex.qty, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet }).eq('id', match.id);
+        const { error } = await sb.from('products').update({ qty: targetQty, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet }).eq('id', match.id);
+        if (error) throw error;
+        match.qty = targetQty;
         result.updated++;
       } else {
         result.skipped++;
@@ -1930,7 +2065,8 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
     } else if (nName) {
       // New product — insert it
       const unit = hasCodeCol ? cellStr(row, 4) : cellStr(row, 3);
-      await sb.from('products').insert({ id: uid(), name: ex.name, company: ex.company, unit: unit || 'ADET', qty: ex.qty, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet, min: 0, market, category: '' });
+      const { error } = await sb.from('products').insert({ id: uid(), name: ex.name, company: ex.company, unit: unit || 'ADET', qty: ex.qty, koli_ici: ex.koli_ici, koli_adet: ex.koli_adet, min: 0, market, category: '' });
+      if (error) throw error;
       result.added++;
     }
   }
@@ -1938,8 +2074,6 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
 
 async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
   const rows = sheetToRows(wb, sheetIdx);
-  // A DB row is matched at most once: the same spec from two suppliers is two stock lines
-  const matchedIds = new Set();
 
   for (const row of rows) {
     const supplier = cellStr(row, 1);
@@ -1962,14 +2096,17 @@ async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
     const nSupplier = norm(supplier);
 
     // Match name AND supplier; each DB row is matched at most once
-    const match = dbMaterials.find(m => !matchedIds.has(m.id) && norm(m.name) === nName && norm(m.supplier || '') === nSupplier);
-    if (match) {
-      matchedIds.add(match.id);
+    const match = dbMaterials.find(m => norm(m.name) === nName && norm(m.supplier || '') === nSupplier);
+    if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      if (match.qty !== qty) {
-        result.changes.push(`${match.name} [${supplier}] (qty:${match.qty}→${qty})`);
-        const { error } = await sb.from('materials').update({ qty }).eq('id', match.id);
+      const targetQty = excelDuplicatePolicy === 'merge'
+        ? (Number(match.qty) || 0) + qty
+        : qty;
+      if (match.qty !== targetQty) {
+        result.changes.push(`${match.name} [${supplier}] (qty:${match.qty}→${targetQty})`);
+        const { error } = await sb.from('materials').update({ qty: targetQty }).eq('id', match.id);
         if (error) throw error;
+        match.qty = targetQty;
         result.updated++;
       } else {
         result.skipped++;
@@ -1998,11 +2135,16 @@ async function syncKoliSheet(wb, sheets, sheetIdx, dbOther, result) {
     const nMsr = norm(measurements);
     // Match by name + measurements
     const match = koliItems.find(o => norm(o.name) === nName && norm(o.measurements || '') === nMsr);
-    if (match) {
+    if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      if (match.qty !== qty) {
-        result.changes.push(`${match.name} (qty:${match.qty}→${qty})`);
-        await sb.from('othermaterials').update({ qty }).eq('id', match.id);
+      const targetQty = excelDuplicatePolicy === 'merge'
+        ? (Number(match.qty) || 0) + qty
+        : qty;
+      if (match.qty !== targetQty) {
+        result.changes.push(`${match.name} (qty:${match.qty}→${targetQty})`);
+        const { error } = await sb.from('othermaterials').update({ qty: targetQty }).eq('id', match.id);
+        if (error) throw error;
+        match.qty = targetQty;
         result.updated++;
       } else {
         result.skipped++;
@@ -2012,7 +2154,8 @@ async function syncKoliSheet(wb, sheets, sheetIdx, dbOther, result) {
       const category = cellStr(row, 1);  // C2
       const usedFor = cellStr(row, 2);   // C3 => condition hint
       const cond = (usedFor && norm(usedFor).includes('YEN')) ? 'yeni' : 'eski';
-      await sb.from('othermaterials').insert({ id: uid(), name, category: category || 'KOLİ', unit: 'ADET', qty, min: 0, section: 'koli', condition: cond, measurements });
+      const { error } = await sb.from('othermaterials').insert({ id: uid(), name, category: category || 'KOLİ', unit: 'ADET', qty, min: 0, section: 'koli', condition: cond, measurements });
+      if (error) throw error;
       result.added++;
     }
   }
@@ -2037,19 +2180,24 @@ async function syncPosetSheet(wb, sheets, sheetIdx, dbOther, result) {
 
     // Match by composed name + measurements
     const match = posetItems.find(o => norm(o.name) === nName && norm(o.measurements || '') === nMsr);
-    if (match) {
+    if (match && excelDuplicatePolicy !== 'keep') {
       result.matched++;
-      if (match.qty !== qty) {
-        result.changes.push(`${match.name} (qty:${match.qty}→${qty})`);
-        await sb.from('othermaterials').update({ qty }).eq('id', match.id);
+      const targetQty = excelDuplicatePolicy === 'merge'
+        ? (Number(match.qty) || 0) + qty
+        : qty;
+      if (match.qty !== targetQty) {
+        result.changes.push(`${match.name} (qty:${match.qty}→${targetQty})`);
+        const { error } = await sb.from('othermaterials').update({ qty: targetQty }).eq('id', match.id);
+        if (error) throw error;
+        match.qty = targetQty;
         result.updated++;
       } else {
         result.skipped++;
       }
     } else if (nName.length > 3) {
       // New poset item — insert it
-      const color = cellStr(row, 2); // C3 = RENK
-      await sb.from('othermaterials').insert({ id: uid(), name: composedName, category: category || 'POŞET', unit: 'KG', qty, min: 0, section: 'poset', condition: 'yeni', measurements });
+      const { error } = await sb.from('othermaterials').insert({ id: uid(), name: composedName, category: category || 'POŞET', unit: 'KG', qty, min: 0, section: 'poset', condition: 'yeni', measurements });
+      if (error) throw error;
       result.added++;
     }
   }
