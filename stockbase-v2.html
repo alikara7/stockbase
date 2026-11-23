@@ -974,18 +974,32 @@ function applyRoleUI() {
 }
 
 // ─── DATA ────────────────────────────────────────────────
+// Supabase returns at most 1000 rows per request, so read page by page.
+// Ordering by id as a tiebreaker keeps rows with equal names from repeating or going missing between pages.
+async function fetchAll(table, orderCol, ascending = true) {
+  const PAGE = 1000;
+  let all = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await sb.from(table).select('*')
+      .order(orderCol, { ascending }).order('id')
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    all = all.concat(data || []);
+    if (!data || data.length < PAGE) return all;
+  }
+}
+
 async function loadAll() {
   setSync('syncing', 'loading…');
   try {
-    const [p, m, o, h] = await Promise.all([
-      sb.from('products').select('*').order('name'),
-      sb.from('materials').select('*').order('name'),
-      sb.from('othermaterials').select('*').order('name'),
-      sb.from('history').select('*').order('ts', { ascending: false })
+    const [pd, md, od, hd] = await Promise.all([
+      fetchAll('products', 'name'),
+      fetchAll('materials', 'name'),
+      fetchAll('othermaterials', 'name'),
+      fetchAll('history', 'ts', false)
     ]);
-    if (p.error || m.error || o.error || h.error) throw new Error();
-    products = p.data || []; materials = m.data || [];
-    othermaterials = o.data || []; history = (h.data || []).sort((a,b)=>{
+    products = pd; materials = md; othermaterials = od;
+    history = hd.sort((a,b)=>{
       const ta = a.ts || parseTimeStr(a.time);
       const tb = b.ts || parseTimeStr(b.time);
       return tb - ta;
@@ -1337,10 +1351,10 @@ function renderLPContent() {
 
   // RAW MATERIALS — show supplier in table
   if (lpCurrentTab === 'materials') {
-    // Deduplicate by normalized name; prefer unit 'U' (canonical micron) over 'Au' etc.
+    // Deduplicate by name + supplier; prefer unit 'U' (canonical micron) over 'Au' etc.
     const _byName = {};
     materials.forEach(i => {
-      const key = normalizeItemKey(i.name);
+      const key = normalizeItemKey(i.name) + '|' + normalizeItemKey(i.supplier || '');
       if (!_byName[key]) {
         _byName[key] = i;
       } else {
@@ -1513,14 +1527,14 @@ async function saveItem() {
   }
   const btn = document.getElementById('item-save-btn');
   btn.disabled = true; btn.textContent = t('saving');
-  // Duplicate guard: block adding a new material if normalized name already exists
+  // Duplicate guard: block adding a material if this name already exists for the same supplier
   if (!editId && editType === 'materials') {
-    const newKey = normalizeItemKey(name);
-    const exists = materials.some(m => normalizeItemKey(m.name) === newKey);
+    const newKey = normalizeItemKey(name) + '|' + normalizeItemKey(extra.supplier || '');
+    const exists = materials.some(m => normalizeItemKey(m.name) + '|' + normalizeItemKey(m.supplier || '') === newKey);
     if (exists) {
       toast(lang==='tr'
-        ? 'Bu isimde bir hammadde zaten mevcut'
-        : 'A material with this name already exists', 'error');
+        ? 'Bu isim ve tedarikçide bir hammadde zaten mevcut'
+        : 'A material with this name and supplier already exists', 'error');
       btn.disabled = false; btn.textContent = t('saveItem');
       return;
     }
@@ -1724,6 +1738,8 @@ function showExcelOverlay(icon, title, bodyHtml, showClose) {
 
 function norm(s) {
   let v = (s || '').toString().trim().toUpperCase().replace(/\s+/g, ' ');
+  // toUpperCase turns µ (U+00B5) into Μ (U+039C); fold it back so both spellings compare equal
+  v = v.replace(/\u039C/g, '\u00B5');
   // Fix UTF-8 double-encoding first: Âµ → µ
   v = v.replace(/\u00c2\u00b5/gi, 'µ').replace(/Âµ/gi, 'µ');
   // Normalize micron variants: Aµ/Âµ/AU/Aμ after digit → µ; standalone μ/U → µ
@@ -1782,15 +1798,12 @@ async function doExcelSync(wb) {
   try {
     const sheets = wb.SheetNames;
 
-    // Reload current data from Supabase
-    const [pRes, mRes, oRes] = await Promise.all([
-      sb.from('products').select('*'),
-      sb.from('materials').select('*'),
-      sb.from('othermaterials').select('*')
+    // Reload all current rows from Supabase (every page)
+    const [dbProducts, dbMaterials, dbOther] = await Promise.all([
+      fetchAll('products', 'name'),
+      fetchAll('materials', 'name'),
+      fetchAll('othermaterials', 'name')
     ]);
-    const dbProducts = pRes.data || [];
-    const dbMaterials = mRes.data || [];
-    const dbOther = oRes.data || [];
 
     const results = { products: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
                       materials: {updated:0, matched:0, notFound:[], skipped:0, added:0, changes:[]},
@@ -1925,6 +1938,8 @@ async function syncProductSheet(wb, sheets, sheetIdx, market, dbProducts, result
 
 async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
   const rows = sheetToRows(wb, sheetIdx);
+  // A DB row is matched at most once: the same spec from two suppliers is two stock lines
+  const matchedIds = new Set();
 
   for (const row of rows) {
     const supplier = cellStr(row, 1);
@@ -1937,22 +1952,32 @@ async function syncMaterialSheet(wb, sheets, sheetIdx, dbMaterials, result) {
     if (!type) continue;
 
     // Compose name: TYPE - COLOR - WIDTH mm - MICRON µ (always use µ micro sign)
-    const composedName = normalizeMicronInName(`${type} - ${color} - ${width} mm - ${micron} µ`);
+    // Same name convert_stok.ps1 builds: empty parts are skipped
+    const parts = [type];
+    if (color) parts.push(color);
+    if (width) parts.push(`${width} mm`);
+    if (micron) parts.push(`${micron} µ`);
+    const composedName = normalizeMicronInName(parts.join(' - '));
     const nName = norm(composedName);
+    const nSupplier = norm(supplier);
 
-    const match = dbMaterials.find(m => norm(m.name) === nName);
+    // Match name AND supplier; each DB row is matched at most once
+    const match = dbMaterials.find(m => !matchedIds.has(m.id) && norm(m.name) === nName && norm(m.supplier || '') === nSupplier);
     if (match) {
+      matchedIds.add(match.id);
       result.matched++;
       if (match.qty !== qty) {
-        result.changes.push(`${match.name} (qty:${match.qty}→${qty})`);
-        await sb.from('materials').update({ qty }).eq('id', match.id);
+        result.changes.push(`${match.name} [${supplier}] (qty:${match.qty}→${qty})`);
+        const { error } = await sb.from('materials').update({ qty }).eq('id', match.id);
+        if (error) throw error;
         result.updated++;
       } else {
         result.skipped++;
       }
-    } else if (type) {
+    } else {
       // New material — insert it
-      await sb.from('materials').insert({ id: uid(), name: composedName, category: type, supplier, unit: 'KG', qty, min: 0 });
+      const { error } = await sb.from('materials').insert({ id: uid(), name: composedName, category: type, supplier, unit: 'KG', qty, min: 0 });
+      if (error) throw error;
       result.added++;
     }
   }
