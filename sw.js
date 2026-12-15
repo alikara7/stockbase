@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stockbase-v18';
+const CACHE_NAME = 'stockbase-v20';
 const PRECACHE = [
   './stockbase-v2.html',
   'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
